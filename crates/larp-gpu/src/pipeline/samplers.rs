@@ -95,12 +95,13 @@ static MADE: OnceLock<Mutex<Made>> = OnceLock::new();
 /// Makes the title's samplers in their order. Called right after the device
 /// is made, before anything else has a static sampler.
 pub(crate) fn prime(device: &ID3D12Device) {
-    if crate::host::on_wine() {
-        prime_wine(device);
-        return;
-    }
-    if !nvidia(device) {
-        return;
+    match how(crate::host::on_wine(), || nvidia(device)) {
+        Prime::InPipelines => {
+            prime_wine(device);
+            return;
+        }
+        Prime::No => return,
+        Prime::InRoots => {}
     }
     let mut roots = Vec::with_capacity(TITLE.len());
     for w in &TITLE {
@@ -115,6 +116,28 @@ pub(crate) fn prime(device: &ID3D12Device) {
     }
     tracing::info!(samplers = roots.len(), "static samplers: made first, in a fixed order (NVIDIA)");
     let _ = MADE.set(Mutex::new(Made { samplers: TITLE.to_vec(), _roots: roots }));
+}
+
+/// How [`prime`] gives the driver the title's samplers in a fixed order.
+#[derive(Debug, PartialEq, Eq)]
+enum Prime {
+    /// Under Wine, on any card: vkd3d-proton places a static sampler when
+    /// it compiles a pipeline, not a root signature ([`prime_wine`]).
+    InPipelines,
+    /// Native NVIDIA: root signatures place them.
+    InRoots,
+    /// Elsewhere the order does not matter.
+    No,
+}
+
+fn how(wine: bool, nvidia: impl FnOnce() -> bool) -> Prime {
+    if wine {
+        Prime::InPipelines
+    } else if nvidia() {
+        Prime::InRoots
+    } else {
+        Prime::No
+    }
 }
 
 /// What the name of a blob takes besides its root signature: the places of
@@ -404,6 +427,15 @@ fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12Ro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wine_orders_the_samplers_in_pipelines_on_every_card() {
+        // Under Wine the order comes from pipelines whatever the vendor (the
+        // card is not even asked); natively only NVIDIA needs it, in roots.
+        assert_eq!(how(true, || panic!("the card is not asked under Wine")), Prime::InPipelines);
+        assert_eq!(how(false, || true), Prime::InRoots);
+        assert_eq!(how(false, || false), Prime::No);
+    }
 
     #[test]
     fn the_titles_comparing_samplers_are_the_ones_with_a_comparison() {
